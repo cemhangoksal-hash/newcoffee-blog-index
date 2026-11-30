@@ -107,6 +107,8 @@ def read(url):
         return data
 
 def live():
+    previous = json.loads(OUTPUT.read_text()) if OUTPUT.exists() else {"items":[]}
+    old = {r["url"]:r for r in previous["items"]}
     rows = []
     for sitemap in ("blogs.xml", "pages.xml"):
         xml = ET.fromstring(read(BASE + "/" + sitemap))
@@ -126,18 +128,41 @@ def live():
                 if error.code == 404:
                     continue
                 raise
+            metadata = Content()
+            metadata.feed(raw)
+            next_match = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', raw, re.S)
+            if not next_match:
+                raise ValueError("Missing storefront payload: " + url)
+            props = json.loads(next_match.group(1))["props"]["pageProps"]
+            specific = props.get("pageSpecificData") or {}
             parsed = Content()
-            parsed.feed(raw)
+            parsed.meta = metadata.meta
             slug = path.rstrip("/").split("/")[-1]
-            if sitemap == "pages.xml" and slug not in EDITORIAL and parsed.meta.get("og:type") != "article" and not re.search(r'"@type"\s*:\s*"(?:BlogPosting|Article)"', raw):
-                continue
-            if sitemap == "blogs.xml" and len(parsed.text) < 200:
+            if sitemap == "blogs.xml":
+                body = (specific.get("blogContent") or {}).get("content")
+                if not body:
+                    continue
+                parsed.feed(body)
+            else:
+                blocks = [p.get("propValues",{}).get("content","") for p in props.get("propValues",[]) if set(p.get("propValues",{})) == {"content"}]
+                blocks = [b for b in blocks if isinstance(b,str)]
+                editorial = slug in EDITORIAL or any('data-nc-article="true"' in b or "data-nc-article='true'" in b for b in blocks) or metadata.meta.get("og:type") == "article"
+                if not editorial:
+                    continue
+                for block in blocks:
+                    if "nc-reading-library" not in block:
+                        parsed.feed(block)
+            if len(parsed.text) < 200:
                 continue
             if "noindex" in parsed.meta.get("robots", "").lower():
                 continue
-            title = parsed.meta.get("og:title") or "".join(parsed.title)
+            title = specific.get("title") or props.get("pageTitle") or metadata.meta.get("og:title") or "".join(metadata.title)
             if title.strip():
-                rows.append(record(url, title, parsed.meta.get("description", ""), parsed, item.findtext("{*}lastmod", "")))
+                stamp = specific.get("publishedAt") or specific.get("createdAt")
+                date = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc).isoformat() if isinstance(stamp,(int,float)) else old.get(url,{}).get("date","")
+                row = record(url, title, props.get("pageDescription") or metadata.meta.get("description", ""), parsed, date)
+                row["first_seen"] = old.get(url,{}).get("first_seen","") if url in old else datetime.datetime.now(datetime.timezone.utc).isoformat()
+                rows.append(row)
     return rows
 
 def main():
@@ -152,7 +177,14 @@ def main():
         old = json.loads(OUTPUT.read_text())["items"]
         if len(unique) < len(old) * .8:
             raise ValueError("Unexpected loss of indexed articles")
-    payload = {"updated":datetime.datetime.now(datetime.timezone.utc).isoformat(), "items":sorted(unique.values(), key=lambda r:r["url"])}
+    previous = json.loads(OUTPUT.read_text()) if OUTPUT.exists() else {}
+    featured = previous.get("featured","")
+    new_items = [r for r in unique.values() if r.get("first_seen")]
+    if new_items:
+        featured = max(new_items,key=lambda r:r["first_seen"])["url"]
+    if featured not in unique:
+        featured = max(unique.values(),key=lambda r:r.get("date",""))["url"]
+    payload = {"featured":featured,"updated":datetime.datetime.now(datetime.timezone.utc).isoformat(), "items":sorted(unique.values(), key=lambda r:r["url"])}
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     temp = OUTPUT.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",",":")), encoding="utf-8")
