@@ -3,6 +3,7 @@ import datetime
 import json
 import pathlib
 import re
+import sys
 import time
 import urllib.request
 import urllib.error
@@ -97,14 +98,33 @@ def read(url):
     p = urllib.parse.urlsplit(url)
     if p.scheme != "https" or p.netloc != "newcoffee.com.tr":
         raise ValueError("Invalid storefront URL")
+    # Keep the normal crawl cadence and retry only the transient failure
+    # seen in Actions (connection/read timeout). Do not retry HTTP responses.
     time.sleep(.5)
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"NewCoffeeSearchIndex/1.0"}), timeout=30) as response:
-        if urllib.parse.urlsplit(response.geturl()).netloc != p.netloc:
-            raise ValueError("Unexpected redirect")
-        data = response.read(20_000_001)
-        if len(data) > 20_000_000:
-            raise ValueError("Response too large")
-        return data
+    delays = (0, 2, 5)
+    request = urllib.request.Request(url, headers={"User-Agent":"NewCoffeeSearchIndex/1.0"})
+    path = p.path or "/"
+    for attempt, delay in enumerate(delays, 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                if urllib.parse.urlsplit(response.geturl()).netloc != p.netloc:
+                    raise ValueError("Unexpected redirect")
+                data = response.read(20_000_001)
+                if len(data) > 20_000_000:
+                    raise ValueError("Response too large")
+                return data
+        except (TimeoutError, urllib.error.URLError) as error:
+            timed_out = isinstance(error, TimeoutError) or (
+                not isinstance(error, urllib.error.HTTPError)
+                and isinstance(error.reason, TimeoutError)
+            )
+            if not timed_out:
+                raise
+            if attempt == len(delays):
+                raise TimeoutError(f"{path}: timeout after {attempt} attempts; index not replaced") from error
+            print(f"WARNING: {path}: timeout on attempt {attempt}/{len(delays)}; retrying in {delays[attempt]}s", file=sys.stderr)
 
 def live():
     previous = json.loads(OUTPUT.read_text()) if OUTPUT.exists() else {"items":[]}
